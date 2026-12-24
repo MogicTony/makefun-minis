@@ -1,2 +1,0 @@
-# makefun-minis
-For Muse
