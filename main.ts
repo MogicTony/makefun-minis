@@ -1,58 +1,67 @@
-// Whitespace Squeezer: squeeze every run of spaces/tabs inside a line to
-// one space, and drop runs at the start or end of a line. Only space
-// (0x20) and tab (0x09) are blanks and only LF (0x0a) ends a line; every
-// other byte is content and is copied unchanged, so the work is done on
-// raw bytes and multi-byte UTF-8 sequences pass through untouched.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-
-const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-
-const name = readdirSync(inputDir)[0];
-const buffer = readFileSync(inputDir + "/" + name);
-const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.length);
-
-// One pass, in place. The output is never longer than the input (a run
-// of blanks becomes at most one space, everything else copies
-// one-for-one), and the write position never passes the read position,
-// so writing back into the same buffer cannot clobber unread input and
-// no second buffer is allocated.
+// JSONL object filter.
 //
-// State of the current line:
-//   0 = nothing written yet on this line (leading blanks are dropped)
-//   1 = inside the line's content
-//   2 = one space has been written for a run of blanks after content.
-//       It stays if more content follows on the line; before an LF or
-//       at end of file the write position steps back over it, so a
-//       trailing run leaves nothing. Writing it at once keeps the
-//       common content byte free of any pending-space check.
-let out = 0;
-let state = 0;
-let i = 0;
-const length = bytes.length;
+// Reads the one <id>.in file in the input directory and writes <id>.out in
+// the output directory (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR when set,
+// else /input and /output). A line ends at an LF byte and nowhere else, so
+// a CR before an LF is part of its line and is kept with it. Lines that
+// parse, per RFC 8259, as a single JSON object are written with their
+// original bytes unchanged, each followed by one LF; every other line
+// (arrays, strings, numbers, true/false/null, malformed JSON, blank lines)
+// is dropped. The answer file is always written, even when it is empty.
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-while (i < length) {
-  const b = bytes[i++];
-  if (b > 32) {
-    // Ordinary byte (includes every byte of a multi-byte character).
-    bytes[out++] = b;
-    state = 1;
-  } else if (b === 32 || b === 9) {
-    if (state === 1) {
-      bytes[out++] = 32;
-      state = 2;
-    }
-  } else if (b === 10) {
-    if (state === 2) out--;
-    bytes[out++] = 10;
-    state = 0;
-  } else {
-    // Other control bytes (vertical tab, form feed, ...) are content.
-    bytes[out++] = b;
-    state = 1;
+const LF = 0x0a;
+const CR = 0x0d;
+const TAB = 0x09;
+const SPACE = 0x20;
+const OPEN_BRACE = 0x7b; // {
+
+const inputDir: string = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir: string = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+
+const inputName: string =
+  readdirSync(inputDir).find((name) => name.endsWith(".in")) ?? "";
+const outputName: string = inputName.replace(/\.in$/, ".out");
+
+// Work on the raw bytes: kept lines are copied out exactly as read, never
+// decoded and re-encoded, so CRs, surrounding spaces/tabs and multi-byte
+// characters survive untouched.
+const data: Buffer = readFileSync(join(inputDir, inputName));
+const lf: Buffer = Buffer.from([LF]);
+const kept: Buffer[] = [];
+
+let start = 0;
+while (start < data.length) {
+  const end = data.indexOf(LF, start);
+  const lineEnd = end === -1 ? data.length : end; // last line may lack LF
+  const line: Buffer = data.subarray(start, lineEnd);
+  start = end === -1 ? data.length : end + 1;
+
+  // Cheap pre-filter: an object line's first byte that is not JSON white
+  // space (space, tab, CR; LF cannot occur inside a line) must be '{'.
+  // Anything else -- '[', '"', a digit, a letter, a form feed, a no-break
+  // space, or nothing at all -- cannot be an object, so skip the parse.
+  let i = 0;
+  while (i < line.length && (line[i] === SPACE || line[i] === TAB || line[i] === CR)) i++;
+  if (i >= line.length || line[i] !== OPEN_BRACE) continue;
+
+  // JSON.parse takes exactly what the RFC 8259 grammar takes: it rejects
+  // trailing commas, single quotes, bad numbers, raw control characters in
+  // strings and extra values after the object, while accepting duplicate
+  // keys, "__proto__" keys, huge numbers and lone-surrogate escapes.
+  let value: unknown;
+  try {
+    value = JSON.parse(line.toString("utf8"));
+  } catch {
+    continue; // malformed JSON
+  }
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    kept.push(line, lf);
   }
 }
-if (state === 2) out--;
 
-const outName = name.endsWith(".in") ? name.slice(0, -3) + ".out" : name + ".out";
-writeFileSync(outputDir + "/" + outName, buffer.subarray(0, out));
+// One write of the concatenated answer; Buffer.concat([]) is empty, so a
+// file with no passing line (including a 0-byte input) still gets its
+// empty answer file.
+writeFileSync(join(outputDir, outputName), Buffer.concat(kept));
